@@ -13,6 +13,14 @@ public class LlmOptions
     public ModelConfig? Whisper { get; set; }
     public ModelConfig? ImageGen { get; set; }
     public ModelConfig? Vision { get; set; }
+
+    /// <summary>
+    /// LLM:IsolateByApiKey. On: the circuit breaker and the provider client are kept per API key, so a Backup tier that
+    /// runs the primary's model on another key is really called with its own key; and an exhausted or invalid key is not
+    /// retried — the call goes straight to Backup. Off (default): both are shared by model, as before — with the same model
+    /// in both tiers the Backup key is never used.
+    /// </summary>
+    public bool IsolateByApiKey { get; set; }
 }
 
 public class ModelConfig
@@ -70,6 +78,13 @@ public class ModelConfig
     [JsonPropertyName("reasoningTokenCost")]
     public decimal? ReasoningTokenCost { set { if (value.HasValue) ReasoningTokenCostPer1K = value.Value; } get => null; }
 
+    internal ModelConfig WithApiKey(string? apiKey)
+    {
+        var copy = (ModelConfig)MemberwiseClone();
+        copy.ApiKey = apiKey;
+        return copy;
+    }
+
     internal bool IsConfigured => !string.IsNullOrEmpty(Model);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -115,6 +130,8 @@ public static class LlmOptionsExtensions
             Advanced = !string.IsNullOrWhiteSpace(advanced) ? ModelConfig.FromJson(advanced) : simpleConfig,
             Backup = !string.IsNullOrWhiteSpace(backup) ? ModelConfig.FromJson(backup) : simpleConfig,
             Vision = !string.IsNullOrWhiteSpace(vision) ? ModelConfig.FromJson(vision) : null,
+            IsolateByApiKey = bool.TryParse(
+                configuration["LLM:IsolateByApiKey"] ?? configuration["LLM__IsolateByApiKey"], out var isolate) && isolate,
         };
     }
 }

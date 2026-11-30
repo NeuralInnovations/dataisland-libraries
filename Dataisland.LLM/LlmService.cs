@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using Dataisland.LLM.Providers;
 using Microsoft.Extensions.Logging;
 using Polly;
@@ -26,12 +28,12 @@ public class LlmService : ILlmService
     }
 
     /// <summary>
-    /// Per-provider circuit breaker so that a failing Normal tier
-    /// does not block Backup tier (they typically use different providers/models).
+    /// Circuit breaker per provider and model — and per API key when <see cref="LlmOptions.IsolateByApiKey"/> is on — so that
+    /// a failing Normal tier does not block the Backup tier.
     /// </summary>
     private ResiliencePipeline GetCircuitBreaker(ModelConfig config)
     {
-        var key = $"{config.Provider}:{config.Model}";
+        var key = $"{config.Provider}:{config.Model}{KeySuffix(config)}";
         return _circuitBreakers.GetOrAdd(key, _ => new ResiliencePipelineBuilder()
             .AddCircuitBreaker(new CircuitBreakerStrategyOptions
             {
@@ -150,9 +152,11 @@ public class LlmService : ILlmService
         TimeSpan? timeout,
         CancellationToken ct,
         string? cachedContentName,
-        LlmAttemptJournal journal)
+        LlmAttemptJournal journal,
+        ModelConfig? fellBackFrom = null,
+        ModelConfig? configOverride = null)
     {
-        var config = GetConfig(tier);
+        var config = configOverride ?? GetConfig(tier);
         var provider = GetOrCreateProvider(config);
         var (fallbackMessages, fallbackSystemPrompt) = WithCachedPrefixInline(messages, systemPrompt, cachedContentName);
 
@@ -218,7 +222,7 @@ public class LlmService : ILlmService
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "content_blocked").Inc();
                 _logger.LogWarning(ex, "LLM content blocked on tier {Tier}, skipping retries and falling back to Backup", tier);
                 return await CompleteAsyncCore(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
-                    temperature, maxTokens, timeout, ct, null, journal);
+                    temperature, maxTokens, timeout, ct, null, journal, config);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -231,8 +235,32 @@ public class LlmService : ILlmService
                 // Timeout — no point retrying, go to backup
                 if (tier != ModelTier.Backup)
                     return await CompleteAsyncCore(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
-                        temperature, maxTokens, timeout, ct, null, journal);
+                        temperature, maxTokens, timeout, ct, null, journal, config);
                 throw new TimeoutException($"LLM call timed out after {effectiveTimeoutSeconds}s (model: {config.Model})");
+            }
+            catch (Exception ex) when (tier == ModelTier.Backup && (ex is BrokenCircuitException || KeyFailure(ex) is not null)
+                && BackupOnPrimaryKey(config, fellBackFrom) is not null)
+            {
+                // The primary did not fail on its key (a refused or unparseable answer, a timeout), and the Backup's own key
+                // cannot answer. Ask the Backup model on the primary's key — the call this fallback always made before the
+                // keys were isolated — instead of failing the case over a second key nobody is watching.
+                var status = KeyFailure(ex) ?? "circuit_open";
+                LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
+                _logger.LogWarning("Backup key unavailable ({Status}) for tier {Tier}, using the primary's key", status, tier);
+                return await CompleteAsyncCore(ModelTier.Backup, messages, systemPrompt,
+                    temperature, maxTokens, timeout, ct, null, journal, null, BackupOnPrimaryKey(config, fellBackFrom));
+            }
+            catch (Exception ex) when (KeyFailure(ex) is not null)
+            {
+                var status = KeyFailure(ex)!;
+                LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
+                _logger.LogWarning(ex, "LLM key unavailable ({Status}) on tier {Tier}", status, tier);
+                // The last tier: reported as an open circuit, so callers keep treating "no tier can answer" as transient —
+                // what they received before, when the Backup shared the primary's breaker — now with the reason in it.
+                if (tier == ModelTier.Backup)
+                    throw ex as BrokenCircuitException ?? new BrokenCircuitException($"LLM key unavailable ({status})", ex);
+                return await CompleteAsyncCore(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
+                    temperature, maxTokens, timeout, ct, null, journal);
             }
             catch (Exception ex) when (attempt < retryDelays.Length)
             {
@@ -256,7 +284,7 @@ public class LlmService : ILlmService
                 _logger.LogWarning(ex, "LLM call failed for tier {Tier} after {Attempts} attempts, falling back to Backup",
                     tier, retryDelays.Length + 1);
                 return await CompleteAsyncCore(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
-                    temperature, maxTokens, timeout, ct, null, journal);
+                    temperature, maxTokens, timeout, ct, null, journal, config);
             }
         }
 
@@ -292,9 +320,11 @@ public class LlmService : ILlmService
         IReadOnlyDictionary<string, string[]>? propertyEnums,
         CancellationToken ct,
         string? cachedContentName,
-        LlmAttemptJournal journal) where T : class
+        LlmAttemptJournal journal,
+        ModelConfig? fellBackFrom = null,
+        ModelConfig? configOverride = null) where T : class
     {
-        var config = GetConfig(tier);
+        var config = configOverride ?? GetConfig(tier);
         var supportsJsonSchema = SupportsJsonSchema(config);
         var baseSchema = JsonSchemaGenerator.Generate<T>();
         // Per-request tightening (e.g. Phase C's candidate file IDs). We don't touch the
@@ -394,7 +424,7 @@ public class LlmService : ILlmService
                         ? Math.Max(0.5f, (temperature ?? config.Temperature) + 0.4f)
                         : temperature;
                     return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
-                        backupTemperature, maxTokens, timeout, propertyEnums, ct, null, journal);
+                        backupTemperature, maxTokens, timeout, propertyEnums, ct, null, journal, config);
                 }
 
                 if (attempt > 0)
@@ -431,7 +461,7 @@ public class LlmService : ILlmService
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "content_blocked").Inc();
                 _logger.LogWarning(ex, "LLM content blocked on tier {Tier}<{Type}>, skipping retries and falling back to Backup", tier, typeName);
                 return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
-                    temperature, maxTokens, timeout, propertyEnums, ct, null, journal);
+                    temperature, maxTokens, timeout, propertyEnums, ct, null, journal, config);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -443,8 +473,32 @@ public class LlmService : ILlmService
 
                 if (tier != ModelTier.Backup)
                     return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
-                        temperature, maxTokens, timeout, propertyEnums, ct, null, journal);
+                        temperature, maxTokens, timeout, propertyEnums, ct, null, journal, config);
                 throw new TimeoutException($"LLM call timed out after {effectiveTimeoutSeconds}s (model: {config.Model})");
+            }
+            catch (Exception ex) when (tier == ModelTier.Backup && (ex is BrokenCircuitException || KeyFailure(ex) is not null)
+                && BackupOnPrimaryKey(config, fellBackFrom) is not null)
+            {
+                // The primary did not fail on its key (a refused or unparseable answer, a timeout), and the Backup's own key
+                // cannot answer. Ask the Backup model on the primary's key — the call this fallback always made before the
+                // keys were isolated — instead of failing the case over a second key nobody is watching.
+                var status = KeyFailure(ex) ?? "circuit_open";
+                LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
+                _logger.LogWarning("Backup key unavailable ({Status}) for tier {Tier}<{Type}>, using the primary's key", status, tier, typeName);
+                return await CompleteAsyncCore<T>(ModelTier.Backup, messages, systemPrompt,
+                    temperature, maxTokens, timeout, propertyEnums, ct, null, journal, null, BackupOnPrimaryKey(config, fellBackFrom));
+            }
+            catch (Exception ex) when (KeyFailure(ex) is not null)
+            {
+                var status = KeyFailure(ex)!;
+                LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
+                _logger.LogWarning(ex, "LLM key unavailable ({Status}) on tier {Tier}<{Type}>", status, tier, typeName);
+                // The last tier: reported as an open circuit, so callers keep treating "no tier can answer" as transient —
+                // what they received before, when the Backup shared the primary's breaker — now with the reason in it.
+                if (tier == ModelTier.Backup)
+                    throw ex as BrokenCircuitException ?? new BrokenCircuitException($"LLM key unavailable ({status})", ex);
+                return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
+                    temperature, maxTokens, timeout, propertyEnums, ct, null, journal);
             }
             catch (Exception ex) when (attempt < retryDelays.Length)
             {
@@ -466,7 +520,7 @@ public class LlmService : ILlmService
                 _logger.LogWarning(ex, "LLM call failed for tier {Tier}<{Type}> after {Attempts} attempts, falling back to Backup",
                     tier, typeName, retryDelays.Length + 1);
                 return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
-                    temperature, maxTokens, timeout, propertyEnums, ct, null, journal);
+                    temperature, maxTokens, timeout, propertyEnums, ct, null, journal, config);
             }
         }
 
@@ -478,6 +532,42 @@ public class LlmService : ILlmService
     /// metrics — useful when diagnosing whether Gemini quota or generic errors drove a
     /// fallback wave.
     /// </summary>
+    /// <summary>A short digest of the key: tells two keys apart without keeping either as a dictionary key.</summary>
+    private string KeySuffix(ModelConfig config) =>
+        !_options.IsolateByApiKey || string.IsNullOrEmpty(config.ApiKey)
+            ? ""
+            : ":" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(config.ApiKey)))[..12];
+
+    /// <summary>
+    /// The key itself cannot serve any request until a person acts: its project is over the monthly spending cap, or the key
+    /// is invalid. Repeating the call on it only buys the same refusal. Null for everything else (and when the switch is off).
+    /// </summary>
+    private string? KeyFailure(Exception ex)
+    {
+        if (!_options.IsolateByApiKey) return null;
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            if (e.Message.Contains("spending cap", StringComparison.OrdinalIgnoreCase)) return "spend_cap";
+            if (e.Message.Contains("API_KEY_INVALID", StringComparison.OrdinalIgnoreCase)
+                || e.Message.Contains("API key not valid", StringComparison.OrdinalIgnoreCase)
+                || e.Message.Contains("API key expired", StringComparison.OrdinalIgnoreCase))
+                return "invalid_key";
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The Backup configuration on the key of the tier that fell back to it — what a fallback used before keys were isolated.
+    /// Null when that key cannot serve the Backup (another provider or endpoint) or is the Backup's own key already.
+    /// </summary>
+    private ModelConfig? BackupOnPrimaryKey(ModelConfig backup, ModelConfig? primary) =>
+        _options.IsolateByApiKey && primary is not null
+            && string.Equals(primary.Provider, backup.Provider, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(primary.BaseUrl, backup.BaseUrl, StringComparison.Ordinal)
+            && !string.Equals(primary.ApiKey, backup.ApiKey, StringComparison.Ordinal)
+            ? backup.WithApiKey(primary.ApiKey)
+            : null;
+
     private static string ClassifyTransientError(Exception ex)
     {
         for (var e = ex; e is not null; e = e.InnerException!)
@@ -554,7 +644,7 @@ public class LlmService : ILlmService
                 null,
                 _pricingRegistry.GetSnapshot(config.Model, completedAt),
                 null,
-                ex is OperationCanceledException ? "cancelled" : ClassifyTransientError(ex)));
+                ex is OperationCanceledException ? "cancelled" : KeyFailure(ex) ?? ClassifyTransientError(ex)));
             throw;
         }
     }
@@ -685,7 +775,7 @@ public class LlmService : ILlmService
 
     private ILlmProvider GetOrCreateProvider(ModelConfig config)
     {
-        var key = $"{config.Provider}:{config.Model}:{config.BaseUrl}";
+        var key = $"{config.Provider}:{config.Model}:{config.BaseUrl}{KeySuffix(config)}";
 
         // ConcurrentDictionary + GetOrAdd: multiple cases process in parallel and hit a cold
         // provider cache at once; a plain Dictionary corrupts under that race (observed as

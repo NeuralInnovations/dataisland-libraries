@@ -821,6 +821,26 @@ public class ElasticClientImpl : IElasticClient
             .ToList();
     }
 
+    public async Task<IReadOnlyList<SearchHit<T>>> ReadFileOpeningAsync<T>(
+        string[] indices, string fileId, int size, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(fileId) || indices.Length == 0)
+            return [];
+
+        var response = await _client.SearchAsync<T>(s => s
+            .Source(SourceOfPassages)
+            .Index(string.Join(",", indices))
+            .Size(Math.Max(1, size))
+            .Query(q => q.Bool(b => b.Filter(f => f.Term(new TermQuery(new Field("file_id")) { Value = fileId }))))
+            .Sort(so => so.Field(new Field("page"), new FieldSort { Order = SortOrder.Asc })), ct);
+
+        if (!response.IsValidResponse) return [];
+
+        return response.Hits
+            .Select(h => new SearchHit<T>(h.Id!, (float)(h.Score ?? 0), h.Source!))
+            .ToList();
+    }
+
     public async Task<IReadOnlyList<SearchHit<T>>> FindEmptyMetadataAsync<T>(
         string[] indices, int size = 10000, CancellationToken ct = default)
     {

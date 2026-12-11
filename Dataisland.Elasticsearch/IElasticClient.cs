@@ -71,6 +71,15 @@ public interface IElasticClient
     /// </summary>
     Task<IReadOnlyList<SearchHit<T>>> SearchFileByKeywordsAsync<T>(
         string[] indices, string fileId, FileKeywordQuery query, int size, CancellationToken ct = default);
+
+    /// <summary>
+    /// The first chunks of ONE file in reading order (page ascending) — how the document opens. No relevance is involved:
+    /// a document that never names its own scope is represented by its opening, and a keyword search cannot return the
+    /// title page of a document whose title page holds none of the searched words. Callers that need the exact order
+    /// inside a page break ties themselves (the chunk number is the part of the id after '#').
+    /// </summary>
+    Task<IReadOnlyList<SearchHit<T>>> ReadFileOpeningAsync<T>(
+        string[] indices, string fileId, int size, CancellationToken ct = default);
 }
 
 public record SearchHit<T>(string Id, float Score, T Source);

@@ -54,47 +54,71 @@ public class GeminiProvider : ILlmProvider
         // We accumulate chunks into a single Content + use the last chunk's UsageMetadata
         // (which contains the complete tally for the full response), then return as if it
         // were a single response — transparent to every caller in LlmService.
+        return await ReadStreamAsync(
+            _client.Models.GenerateContentStreamAsync(model: _model, contents: contents, config: config),
+            request.Model, config, ct);
+    }
+
+    internal static async Task<LlmResponse> ReadStreamAsync(
+        IAsyncEnumerable<GenerateContentResponse> stream, string model, GenerateContentConfig config,
+        CancellationToken ct = default)
+    {
         var contentBuilder = new System.Text.StringBuilder();
         Candidate? finalCandidate = null;
-        // Running totals from streamed chunks — the SDK streaming API uses a different usage
-        // metadata type than non-streaming, so we extract ints as we go instead of holding
-        // the SDK type directly.
-        int promptTokens = 0, candidateTokens = 0, thoughtTokens = 0, cachedTokens = 0;
+        int? selectedCandidateIndex = null;
+        FinishReason? selectedFinishReason = null;
+        int promptTokens = 0, cachedTokens = 0;
+        int? candidateTokens = null, thoughtTokens = null;
         string? promptBlockReason = null;
         string? promptBlockMessage = null;
 
-        await foreach (var chunk in _client.Models.GenerateContentStreamAsync(
-            model: _model,
-            contents: contents,
-            config: config).WithCancellation(ct))
+        try
         {
-            if (chunk is null) continue;
-
-            if (chunk.PromptFeedback?.BlockReason is not null)
+            await foreach (var chunk in stream.WithCancellation(ct))
             {
-                promptBlockReason = chunk.PromptFeedback.BlockReason.ToString();
-                promptBlockMessage = chunk.PromptFeedback.BlockReasonMessage;
+                if (chunk is null) continue;
+
+                if (chunk.PromptFeedback?.BlockReason is not null)
+                {
+                    promptBlockReason = chunk.PromptFeedback.BlockReason.ToString();
+                    promptBlockMessage = chunk.PromptFeedback.BlockReasonMessage;
+                }
+
+                // Usage metadata is cumulative. Retain the latest reported value for each field.
+                if (chunk.UsageMetadata is { } usage)
+                {
+                    promptTokens = usage.PromptTokenCount ?? promptTokens;
+                    candidateTokens = usage.CandidatesTokenCount ?? candidateTokens;
+                    thoughtTokens = usage.ThoughtsTokenCount ?? thoughtTokens;
+                    cachedTokens = usage.CachedContentTokenCount ?? cachedTokens;
+                }
+
+                var candidate = chunk.Candidates?.FirstOrDefault();
+                if (candidate is not null)
+                {
+                    finalCandidate = candidate;
+                    selectedCandidateIndex ??= candidate.Index ?? 0;
+                }
+
+                // Observe the first selected candidate's finish independently of text and safety
+                // handling, which continue to use each chunk's first candidate.
+                var selectedCandidate = chunk.Candidates?.FirstOrDefault(
+                    item => item is not null && (item.Index ?? 0) == selectedCandidateIndex);
+                if (selectedCandidate?.FinishReason is { } reason && reason != FinishReason.FINISH_REASON_UNSPECIFIED)
+                    selectedFinishReason = reason;
+
+                var chunkText = candidate?.Content?.Parts?.FirstOrDefault()?.Text;
+                if (chunkText is not null)
+                    contentBuilder.Append(chunkText);
             }
-
-            // Usage metadata on streaming chunks is cumulative-so-far, not the final total on
-            // every chunk. Pull from the last non-null one; the streaming API reports final
-            // totals on the terminating chunk.
-            if (chunk.UsageMetadata is var u and not null)
-            {
-                promptTokens = u.PromptTokenCount ?? promptTokens;
-                candidateTokens = u.CandidatesTokenCount ?? candidateTokens;
-                thoughtTokens = u.ThoughtsTokenCount ?? thoughtTokens;
-                cachedTokens = u.CachedContentTokenCount ?? cachedTokens;
-            }
-
-            var candidate = chunk.Candidates?.FirstOrDefault();
-            if (candidate is not null)
-                finalCandidate = candidate;
-
-            var chunkText = candidate?.Content?.Parts?.FirstOrDefault()?.Text;
-            if (chunkText is not null)
-                contentBuilder.Append(chunkText);
         }
+        catch (Exception ex) when (selectedFinishReason == FinishReason.MAX_TOKENS)
+        {
+            LlmTruncationTelemetry.MarkException(ex, GetTruncationDetails(candidateTokens, thoughtTokens, config));
+            throw;
+        }
+
+        var isTruncated = selectedFinishReason == FinishReason.MAX_TOKENS;
 
         // Prompt-level safety block.
         if (promptBlockReason is not null)
@@ -141,22 +165,33 @@ public class GeminiProvider : ILlmProvider
 
         // Empty output with no explicit block: transient failure — raise so the LlmService
         // retry/fallback chain engages instead of passing an empty string downstream.
-        if (candidateTokens == 0 && string.IsNullOrEmpty(completionText))
+        if (candidateTokens.GetValueOrDefault() == 0 && string.IsNullOrEmpty(completionText))
         {
-            throw new InvalidOperationException(
+            var exception = new InvalidOperationException(
                 $"Gemini returned empty completion (prompt_tokens={promptTokens}, candidates=0)");
+            if (isTruncated)
+                LlmTruncationTelemetry.MarkException(exception, GetTruncationDetails(candidateTokens, thoughtTokens, config));
+            throw exception;
         }
 
         return new LlmResponse(
             Content: completionText,
             PromptTokens: promptTokens,
-            CompletionTokens: candidateTokens,
-            Model: request.Model)
+            CompletionTokens: candidateTokens.GetValueOrDefault(),
+            Model: model)
         {
             CachedTokens = cachedTokens,
-            ReasoningTokens = thoughtTokens
+            ReasoningTokens = thoughtTokens.GetValueOrDefault(),
+            IsTruncated = isTruncated,
+            TruncationDetails = isTruncated ? GetTruncationDetails(candidateTokens, thoughtTokens, config) : null
         };
     }
+
+    private static LlmTruncationDetails GetTruncationDetails(
+        int? candidateTokens, int? thoughtTokens, GenerateContentConfig config) =>
+        new(candidateTokens.HasValue || thoughtTokens.HasValue
+            ? (long)candidateTokens.GetValueOrDefault() + thoughtTokens.GetValueOrDefault()
+            : null, config.MaxOutputTokens);
 
     public async IAsyncEnumerable<string> CompleteStreamingAsync(
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct = default)

@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Dataisland.LLM.Providers;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Polly;
 using Polly.CircuitBreaker;
 
@@ -211,7 +212,8 @@ public class LlmService : ILlmService
             catch (BrokenCircuitException ex) when (tier != ModelTier.Backup)
             {
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "circuit_open").Inc();
-                _logger.LogWarning("LLM circuit breaker is open for tier {Tier}, falling back to Backup", tier);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning("LLM circuit breaker is open for tier {Tier}, falling back to Backup", tier);
                 return await CompleteAsyncCore(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
                     temperature, maxTokens, timeout, ct, null, journal);
             }
@@ -220,17 +222,19 @@ public class LlmService : ILlmService
                 // Safety/content-filter block on primary — retrying the same model will reproduce the
                 // block. Jump straight to Backup (typically a different provider).
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "content_blocked").Inc();
-                _logger.LogWarning(ex, "LLM content blocked on tier {Tier}, skipping retries and falling back to Backup", tier);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM content blocked on tier {Tier}, skipping retries and falling back to Backup", tier);
                 return await CompleteAsyncCore(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
                     temperature, maxTokens, timeout, ct, null, journal, config);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
             {
                 sw.Stop();
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "timeout").Inc();
                 LlmMetrics.RequestDurationSeconds.WithLabels(config.Model, tierName, config.Provider).Observe(sw.Elapsed.TotalSeconds);
-                _logger.LogWarning("LLM call timed out after {Timeout}s for tier {Tier} (attempt {Attempt})",
-                    effectiveTimeoutSeconds, tier, attempt + 1);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning("LLM call timed out after {Timeout}s for tier {Tier} (attempt {Attempt})",
+                        effectiveTimeoutSeconds, tier, attempt + 1);
 
                 // Timeout — no point retrying, go to backup
                 if (tier != ModelTier.Backup)
@@ -246,7 +250,8 @@ public class LlmService : ILlmService
                 // keys were isolated — instead of failing the case over a second key nobody is watching.
                 var status = KeyFailure(ex) ?? "circuit_open";
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
-                _logger.LogWarning("Backup key unavailable ({Status}) for tier {Tier}, using the primary's key", status, tier);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning("Backup key unavailable ({Status}) for tier {Tier}, using the primary's key", status, tier);
                 return await CompleteAsyncCore(ModelTier.Backup, messages, systemPrompt,
                     temperature, maxTokens, timeout, ct, null, journal, null, BackupOnPrimaryKey(config, fellBackFrom));
             }
@@ -254,7 +259,8 @@ public class LlmService : ILlmService
             {
                 var status = KeyFailure(ex)!;
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
-                _logger.LogWarning(ex, "LLM key unavailable ({Status}) on tier {Tier}", status, tier);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM key unavailable ({Status}) on tier {Tier}", status, tier);
                 // The last tier: reported as an open circuit, so callers keep treating "no tier can answer" as transient —
                 // what they received before, when the Backup shared the primary's breaker — now with the reason in it.
                 if (tier == ModelTier.Backup)
@@ -267,8 +273,9 @@ public class LlmService : ILlmService
                 // Retryable error (rate limit, server error) — wait and retry on SAME tier
                 var delay = retryDelays[attempt];
                 var category = ClassifyTransientError(ex);
-                _logger.LogWarning(ex, "LLM call failed ({Category}) for tier {Tier} (attempt {Attempt}/{Max}), retrying in {Delay}s",
-                    category, tier, attempt + 1, retryDelays.Length + 1, delay);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM call failed ({Category}) for tier {Tier} (attempt {Attempt}/{Max}), retrying in {Delay}s",
+                        category, tier, attempt + 1, retryDelays.Length + 1, delay);
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, category).Inc();
 
                 await Task.Delay(TimeSpan.FromSeconds(delay), ct);
@@ -281,8 +288,9 @@ public class LlmService : ILlmService
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "error").Inc();
                 LlmMetrics.RequestDurationSeconds.WithLabels(config.Model, tierName, config.Provider).Observe(sw.Elapsed.TotalSeconds);
 
-                _logger.LogWarning(ex, "LLM call failed for tier {Tier} after {Attempts} attempts, falling back to Backup",
-                    tier, retryDelays.Length + 1);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM call failed for tier {Tier} after {Attempts} attempts, falling back to Backup",
+                        tier, retryDelays.Length + 1);
                 return await CompleteAsyncCore(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
                     temperature, maxTokens, timeout, ct, null, journal, config);
             }
@@ -381,7 +389,8 @@ public class LlmService : ILlmService
                 sw.Stop();
                 RecordMetrics(config, tierName, response, sw.Elapsed);
 
-                var parsed = JsonResponseParser.TryParse<T>(response.Content, _logger);
+                var parsed = JsonResponseParser.TryParse<T>(response.Content,
+                    response.IsTruncated ? NullLogger.Instance : _logger);
 
                 // A null parse means the LLM returned malformed/empty JSON. Previously we
                 // retried on the same tier with the same prompt before falling back to Backup
@@ -406,17 +415,19 @@ public class LlmService : ILlmService
                     if (degenerate && attempt < retryDelays.Length)
                     {
                         LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "retry").Inc();
-                        _logger.LogWarning(
-                            "Degenerate/looping response for tier {Tier}<{Type}> (len={Len}) — same-tier retry with raised temperature to break the loop",
-                            tier, typeName, response.Content.Length);
+                        if (!response.IsTruncated)
+                            _logger.LogWarning(
+                                "Degenerate/looping response for tier {Tier}<{Type}> (len={Len}) — same-tier retry with raised temperature to break the loop",
+                                tier, typeName, response.Content.Length);
                         request = request with { Temperature = Math.Max(0.5f, request.Temperature + 0.4f) };
                         continue;
                     }
 
-                    _logger.LogWarning(
-                        "LLM returned unparseable JSON for tier {Tier}<{Type}> — falling straight to Backup. Raw: {Raw}",
-                        tier, typeName,
-                        response.Content.Length > 200 ? response.Content[..200] + "..." : response.Content);
+                    if (!response.IsTruncated)
+                        _logger.LogWarning(
+                            "LLM returned unparseable JSON for tier {Tier}<{Type}> — falling straight to Backup. Raw: {Raw}",
+                            tier, typeName,
+                            response.Content.Length > 200 ? response.Content[..200] + "..." : response.Content);
                     LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "parse_fallback").Inc();
                     // On a degenerate loop, raise the Backup temperature too so it doesn't reproduce
                     // the same deterministic repetition.
@@ -440,7 +451,8 @@ public class LlmService : ILlmService
                 {
                     Attempts = journal.Snapshot(),
                     CachedTokens = response.CachedTokens,
-                    ReasoningTokens = response.ReasoningTokens
+                    ReasoningTokens = response.ReasoningTokens,
+                    IsTruncated = response.IsTruncated
                 };
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -452,24 +464,27 @@ public class LlmService : ILlmService
             catch (BrokenCircuitException ex) when (tier != ModelTier.Backup)
             {
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "circuit_open").Inc();
-                _logger.LogWarning("LLM circuit breaker is open for tier {Tier}<{Type}>, falling back to Backup", tier, typeName);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning("LLM circuit breaker is open for tier {Tier}<{Type}>, falling back to Backup", tier, typeName);
                 return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
                     temperature, maxTokens, timeout, propertyEnums, ct, null, journal);
             }
             catch (LlmContentBlockedException ex) when (tier != ModelTier.Backup)
             {
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "content_blocked").Inc();
-                _logger.LogWarning(ex, "LLM content blocked on tier {Tier}<{Type}>, skipping retries and falling back to Backup", tier, typeName);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM content blocked on tier {Tier}<{Type}>, skipping retries and falling back to Backup", tier, typeName);
                 return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
                     temperature, maxTokens, timeout, propertyEnums, ct, null, journal, config);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
             {
                 sw.Stop();
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "timeout").Inc();
                 LlmMetrics.RequestDurationSeconds.WithLabels(config.Model, tierName, config.Provider).Observe(sw.Elapsed.TotalSeconds);
-                _logger.LogWarning("LLM call timed out after {Timeout}s for tier {Tier}<{Type}> (attempt {Attempt})",
-                    effectiveTimeoutSeconds, tier, typeName, attempt + 1);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning("LLM call timed out after {Timeout}s for tier {Tier}<{Type}> (attempt {Attempt})",
+                        effectiveTimeoutSeconds, tier, typeName, attempt + 1);
 
                 if (tier != ModelTier.Backup)
                     return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
@@ -484,7 +499,8 @@ public class LlmService : ILlmService
                 // keys were isolated — instead of failing the case over a second key nobody is watching.
                 var status = KeyFailure(ex) ?? "circuit_open";
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
-                _logger.LogWarning("Backup key unavailable ({Status}) for tier {Tier}<{Type}>, using the primary's key", status, tier, typeName);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning("Backup key unavailable ({Status}) for tier {Tier}<{Type}>, using the primary's key", status, tier, typeName);
                 return await CompleteAsyncCore<T>(ModelTier.Backup, messages, systemPrompt,
                     temperature, maxTokens, timeout, propertyEnums, ct, null, journal, null, BackupOnPrimaryKey(config, fellBackFrom));
             }
@@ -492,7 +508,8 @@ public class LlmService : ILlmService
             {
                 var status = KeyFailure(ex)!;
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, status).Inc();
-                _logger.LogWarning(ex, "LLM key unavailable ({Status}) on tier {Tier}<{Type}>", status, tier, typeName);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM key unavailable ({Status}) on tier {Tier}<{Type}>", status, tier, typeName);
                 // The last tier: reported as an open circuit, so callers keep treating "no tier can answer" as transient —
                 // what they received before, when the Backup shared the primary's breaker — now with the reason in it.
                 if (tier == ModelTier.Backup)
@@ -504,8 +521,9 @@ public class LlmService : ILlmService
             {
                 var delay = retryDelays[attempt];
                 var category = ClassifyTransientError(ex);
-                _logger.LogWarning(ex, "LLM call failed ({Category}) for tier {Tier}<{Type}> (attempt {Attempt}/{Max}), retrying in {Delay}s",
-                    category, tier, typeName, attempt + 1, retryDelays.Length + 1, delay);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM call failed ({Category}) for tier {Tier}<{Type}> (attempt {Attempt}/{Max}), retrying in {Delay}s",
+                        category, tier, typeName, attempt + 1, retryDelays.Length + 1, delay);
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, category).Inc();
 
                 await Task.Delay(TimeSpan.FromSeconds(delay), ct);
@@ -517,8 +535,9 @@ public class LlmService : ILlmService
                 LlmMetrics.RequestsTotal.WithLabels(config.Model, tierName, config.Provider, "error").Inc();
                 LlmMetrics.RequestDurationSeconds.WithLabels(config.Model, tierName, config.Provider).Observe(sw.Elapsed.TotalSeconds);
 
-                _logger.LogWarning(ex, "LLM call failed for tier {Tier}<{Type}> after {Attempts} attempts, falling back to Backup",
-                    tier, typeName, retryDelays.Length + 1);
+                if (!LlmTruncationTelemetry.IsMarkedException(ex))
+                    _logger.LogWarning(ex, "LLM call failed for tier {Tier}<{Type}> after {Attempts} attempts, falling back to Backup",
+                        tier, typeName, retryDelays.Length + 1);
                 return await CompleteAsyncCore<T>(ModelTier.Backup, fallbackMessages, fallbackSystemPrompt,
                     temperature, maxTokens, timeout, propertyEnums, ct, null, journal, config);
             }
@@ -597,12 +616,14 @@ public class LlmService : ILlmService
         LlmAttemptJournal journal)
     {
         var attempt = journal.NextAttempt();
+        var phase = LlmPhaseContext.Current;
         var startedAt = DateTimeOffset.UtcNow;
         try
         {
             var response = await GetCircuitBreaker(config).ExecuteAsync(
                 async token => await provider.CompleteAsync(request, token), ct);
             var completedAt = DateTimeOffset.UtcNow;
+            LlmTruncationTelemetry.RecordResponse(_logger, phase, response.Model, tier, response);
             var estimate = _pricingRegistry.Estimate(
                 response.Model,
                 response.PromptTokens,
@@ -615,7 +636,7 @@ public class LlmService : ILlmService
                 attempt,
                 response.Model,
                 tier,
-                LlmPhaseContext.Current,
+                phase,
                 startedAt,
                 completedAt,
                 response.PromptTokens,
@@ -624,18 +645,22 @@ public class LlmService : ILlmService
                 response.ReasoningTokens,
                 estimate.Price,
                 estimate.TotalUsd,
-                "response"));
+                "response")
+            {
+                IsTruncated = response.IsTruncated
+            });
             return response;
         }
         catch (Exception ex)
         {
             var completedAt = DateTimeOffset.UtcNow;
+            var isTruncated = LlmTruncationTelemetry.RecordException(_logger, phase, config.Model, tier, ex);
             journal.Append(new LlmAttemptUsage(
                 journal.RequestId,
                 attempt,
                 config.Model,
                 tier,
-                LlmPhaseContext.Current,
+                phase,
                 startedAt,
                 completedAt,
                 null,
@@ -644,7 +669,10 @@ public class LlmService : ILlmService
                 null,
                 _pricingRegistry.GetSnapshot(config.Model, completedAt),
                 null,
-                ex is OperationCanceledException ? "cancelled" : KeyFailure(ex) ?? ClassifyTransientError(ex)));
+                ex is OperationCanceledException ? "cancelled" : KeyFailure(ex) ?? ClassifyTransientError(ex))
+            {
+                IsTruncated = isTruncated
+            });
             throw;
         }
     }

@@ -99,6 +99,11 @@ public sealed class LlmPricingRegistry
         new(new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero), "gemini", "gemini-3.8-flash",
             1.50m, 7.50m, 0.15m, 1m),
 
+        // Qwen4 35B A3B hosted by DeepInfra, public tariff read 2026-12-29. No cache tariff is known: cached input is priced
+        // as ordinary input, an upper bound.
+        new(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero), "openai", "Qwen/Qwen4-35B-A3B",
+            0.048m, 0.288m, 0.048m, 0m),
+
         // TypeSafe System One (Jev 1.13) public token tariff. Output tokens are not billed.
         new(new DateTimeOffset(2026, 9, 21, 0, 0, 0, TimeSpan.Zero), "typesafe", "jev-1.13.0",
             0.042m, 0m, 0m, 0m)

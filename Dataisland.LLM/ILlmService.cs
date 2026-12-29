@@ -82,5 +82,9 @@ public enum ModelTier
     Normal,
     Advanced,
     Backup,
-    Vision
+    Vision,
+
+    /// <summary>A cheap model for the calls whose mistake costs little (LLM__LightModelConfig, an open model as a rule).
+    /// Without that configuration the calls go to the Normal model.</summary>
+    Light
 }

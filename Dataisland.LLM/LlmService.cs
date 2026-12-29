@@ -786,6 +786,7 @@ public class LlmService : ILlmService
         ModelTier.Advanced => _options.Advanced,
         ModelTier.Backup => _options.Backup,
         ModelTier.Vision => _options.Vision ?? _options.Normal,
+        ModelTier.Light => _options.Light ?? _options.Normal,
         _ => _options.Simple
     };
 

@@ -10,12 +10,14 @@ public class OpenAiProvider : ILlmProvider
 {
     private readonly ChatClient _client;
     private readonly string _model;
+    private readonly string? _reasoningEffort;
     private readonly ILogger<OpenAiProvider> _logger;
 
     public OpenAiProvider(ModelConfig config, ILogger<OpenAiProvider> logger)
     {
         _logger = logger;
         _model = config.Model;
+        _reasoningEffort = config.ReasoningEffort;
 
         var options = new OpenAIClientOptions();
         if (!string.IsNullOrWhiteSpace(config.BaseUrl))
@@ -27,7 +29,7 @@ public class OpenAiProvider : ILlmProvider
 
     public async Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct = default)
     {
-        var options = BuildOptions(request);
+        var options = BuildOptions(request, _reasoningEffort);
         var messages = BuildMessages(request);
 
         var response = await _client.CompleteChatAsync(messages, options, ct);
@@ -66,7 +68,7 @@ public class OpenAiProvider : ILlmProvider
     public async IAsyncEnumerable<string> CompleteStreamingAsync(
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var options = BuildOptions(request);
+        var options = BuildOptions(request, _reasoningEffort);
         var messages = BuildMessages(request);
 
         await foreach (var update in _client.CompleteChatStreamingAsync(messages, options, ct))
@@ -79,7 +81,17 @@ public class OpenAiProvider : ILlmProvider
         }
     }
 
-    private static ChatCompletionOptions BuildOptions(LlmRequest request)
+    /// <summary>ModelConfig.ReasoningEffort as the request carries it; null = the parameter is not sent.</summary>
+    internal static ChatReasoningEffortLevel? ReasoningLevel(string? configured)
+    {
+        if (string.IsNullOrWhiteSpace(configured)) return ChatReasoningEffortLevel.Low;
+        var effort = configured.Trim().ToLowerInvariant();
+        // An extensible string enum: a value this SDK version does not name is sent as written.
+        // A bare null would go through the type's implicit string conversion and be sent as an empty value.
+        return effort == "omit" ? (ChatReasoningEffortLevel?)null : new ChatReasoningEffortLevel(effort);
+    }
+
+    internal static ChatCompletionOptions BuildOptions(LlmRequest request, string? reasoningEffort = null)
     {
         var options = new ChatCompletionOptions
         {
@@ -87,9 +99,8 @@ public class OpenAiProvider : ILlmProvider
             // Cap reasoning effort on o-series/gpt-5 models. These prompts are classifiers,
             // extractors, and formatters — the chain-of-thought doesn't improve output quality
             // but burns reasoning tokens priced at the output rate. Non-reasoning models
-            // ignore this field. Low is the minimum this SDK version exposes; if the API
-            // later adds "minimal", bump accordingly.
-            ReasoningEffortLevel = ChatReasoningEffortLevel.Low,
+            // ignore this field. Low unless ModelConfig.ReasoningEffort says otherwise.
+            ReasoningEffortLevel = ReasoningLevel(reasoningEffort),
         };
         if (request.MaxTokens.HasValue)
             options.MaxOutputTokenCount = request.MaxTokens.Value;

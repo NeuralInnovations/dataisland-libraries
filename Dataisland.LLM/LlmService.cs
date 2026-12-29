@@ -804,6 +804,9 @@ public class LlmService : ILlmService
     private ILlmProvider GetOrCreateProvider(ModelConfig config)
     {
         var key = $"{config.Provider}:{config.Model}:{config.BaseUrl}{KeySuffix(config)}";
+        // Two tiers may use one model with different reasoning: without this the first one created serves both.
+        if (!string.IsNullOrWhiteSpace(config.ReasoningEffort))
+            key += $":reasoning={config.ReasoningEffort.Trim().ToLowerInvariant()}";
 
         // ConcurrentDictionary + GetOrAdd: multiple cases process in parallel and hit a cold
         // provider cache at once; a plain Dictionary corrupts under that race (observed as

@@ -59,6 +59,17 @@ public class ModelConfig
     /// </summary>
     public int? ThinkingBudget { get; set; }
 
+    /// <summary>
+    /// The <c>reasoning_effort</c> sent to an OpenAI-compatible endpoint. Only used by the OpenAI provider.
+    /// <list type="bullet">
+    /// <item><c>null</c> (default) — <c>low</c>, as before this setting existed.</item>
+    /// <item><c>omit</c> — the parameter is not sent (a server that rejects it, or whose own default is wanted).</item>
+    /// <item>anything else — sent as written: the names differ between servers (<c>none</c>, <c>off</c>, <c>minimal</c>).</item>
+    /// </list>
+    /// Needed for self-hosted and open models: Qwen4 reads <c>low</c> as "think", not as "do not think".
+    /// </summary>
+    public string? ReasoningEffort { get; set; }
+
     // Aliases for Infisical JSON format: {"modelName":"...", "modelFamily":"..."}
     [JsonPropertyName("modelName")]
     public string? ModelName { set => Model = value ?? Model; get => null; }

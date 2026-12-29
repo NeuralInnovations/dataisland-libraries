@@ -64,6 +64,11 @@ public record LlmResponse(
     string Model
 )
 {
+    /// <summary>The provider explicitly reported reaching its output token limit.</summary>
+    public bool IsTruncated { get; init; }
+
+    internal LlmTruncationDetails? TruncationDetails { get; init; }
+
     /// <summary>
     /// Append-only accounting journal for every provider invocation made to satisfy this logical
     /// request, including paid responses later discarded by parsing, retry, or Backup fallback.
@@ -101,6 +106,9 @@ public record LlmResponse<T>(
     string Model
 )
 {
+    /// <summary>The provider explicitly reported reaching its output token limit.</summary>
+    public bool IsTruncated { get; init; }
+
     public IReadOnlyList<LlmAttemptUsage> Attempts { get; init; } = [];
     public int CachedTokens { get; init; }
     public int ReasoningTokens { get; init; }

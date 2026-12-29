@@ -74,6 +74,11 @@ public static class LlmMetrics
         "LLM request count attributed to the logical phase driving the call.",
         PhaseLabels);
 
+    public static readonly Counter PhaseTruncatedResponsesTotal = Metrics.CreateCounter(
+        "llm_phase_truncated_responses_total",
+        "LLM attempts where the provider explicitly reported reaching its output token limit.",
+        PhaseLabels);
+
     public static readonly Histogram RequestDurationSeconds = Metrics.CreateHistogram(
         "llm_request_duration_seconds",
         "Duration of LLM requests in seconds",

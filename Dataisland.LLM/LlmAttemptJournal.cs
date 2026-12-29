@@ -22,6 +22,8 @@ public sealed record LlmAttemptUsage(
     decimal? CostUsd,
     string Outcome)
 {
+    public bool IsTruncated { get; init; }
+
     public bool HasTokenUsage => PromptTokens.HasValue && CompletionTokens.HasValue;
 }
 

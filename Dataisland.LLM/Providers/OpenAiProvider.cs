@@ -31,14 +31,17 @@ public class OpenAiProvider : ILlmProvider
         var messages = BuildMessages(request);
 
         var response = await _client.CompleteChatAsync(messages, options, ct);
-        var value = response.Value;
+        return MapCompletion(response.Value, request.Model, options);
+    }
 
+    internal LlmResponse MapCompletion(ChatCompletion value, string model, ChatCompletionOptions options)
+    {
+        var isTruncated = value.FinishReason == ChatFinishReason.Length;
         var text = value.Content.Count > 0 ? value.Content[0].Text : null;
-        if (text is null)
+        if (text is null && !isTruncated)
         {
             _logger.LogWarning("OpenAI model {Model} returned no text content. FinishReason: {FinishReason}",
                 _model, value.FinishReason);
-            text = string.Empty;
         }
 
         // OpenAI's OutputTokenCount INCLUDES reasoning tokens on o-series / gpt-5 models.
@@ -46,20 +49,23 @@ public class OpenAiProvider : ILlmProvider
         // cost is tracked separately (same convention as Gemini's CandidatesTokenCount which
         // already excludes thoughtsTokenCount).
         var reasoningTokens = value.Usage?.OutputTokenDetails?.ReasoningTokenCount ?? 0;
-        var outputTokens = value.Usage?.OutputTokenCount ?? 0;
+        var observedOutputTokens = value.Usage?.OutputTokenCount;
+        var outputTokens = observedOutputTokens ?? 0;
         var visibleOutputTokens = outputTokens - reasoningTokens;
         if (visibleOutputTokens < 0) visibleOutputTokens = outputTokens;
         var cachedTokens = value.Usage?.InputTokenDetails?.CachedTokenCount ?? 0;
 
         return new LlmResponse(
-            Content: text,
+            Content: text ?? string.Empty,
             PromptTokens: value.Usage?.InputTokenCount ?? 0,
             CompletionTokens: visibleOutputTokens,
-            Model: request.Model
+            Model: model
         )
         {
             CachedTokens = cachedTokens,
-            ReasoningTokens = reasoningTokens
+            ReasoningTokens = reasoningTokens,
+            IsTruncated = isTruncated,
+            TruncationDetails = isTruncated ? new(observedOutputTokens, options.MaxOutputTokenCount) : null
         };
     }
 
@@ -79,7 +85,7 @@ public class OpenAiProvider : ILlmProvider
         }
     }
 
-    private static ChatCompletionOptions BuildOptions(LlmRequest request)
+    internal static ChatCompletionOptions BuildOptions(LlmRequest request)
     {
         var options = new ChatCompletionOptions
         {

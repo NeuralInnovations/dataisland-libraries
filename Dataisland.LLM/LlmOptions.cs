@@ -14,6 +14,10 @@ public class LlmOptions
     public ModelConfig? ImageGen { get; set; }
     public ModelConfig? Vision { get; set; }
 
+    /// <summary>LLM:LightModelConfig — the model of <see cref="ModelTier.Light"/>. Null (default): there is none, and the
+    /// tier answers from <see cref="Normal"/>.</summary>
+    public ModelConfig? Light { get; set; }
+
     /// <summary>
     /// LLM:IsolateByApiKey. On: the circuit breaker and the provider client are kept per API key, so a Backup tier that
     /// runs the primary's model on another key is really called with its own key; and an exhausted or invalid key is not
@@ -132,6 +136,7 @@ public static class LlmOptionsExtensions
             ?? configuration["BACKUP_MODEL_CONFIG"];
         var vision = configuration["LLM:VisionModelConfig"] ?? configuration["LLM__VisionModelConfig"]
             ?? configuration["VISION_MODEL_CONFIG"];
+        var light = configuration["LLM:LightModelConfig"] ?? configuration["LLM__LightModelConfig"];
 
         var simpleConfig = ModelConfig.FromJson(simple);
         return new LlmOptions
@@ -141,6 +146,7 @@ public static class LlmOptionsExtensions
             Advanced = !string.IsNullOrWhiteSpace(advanced) ? ModelConfig.FromJson(advanced) : simpleConfig,
             Backup = !string.IsNullOrWhiteSpace(backup) ? ModelConfig.FromJson(backup) : simpleConfig,
             Vision = !string.IsNullOrWhiteSpace(vision) ? ModelConfig.FromJson(vision) : null,
+            Light = !string.IsNullOrWhiteSpace(light) ? ModelConfig.FromJson(light) : null,
             IsolateByApiKey = bool.TryParse(
                 configuration["LLM:IsolateByApiKey"] ?? configuration["LLM__IsolateByApiKey"], out var isolate) && isolate,
         };
